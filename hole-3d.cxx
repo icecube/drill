@@ -34,8 +34,9 @@ struct segment{
   double hole_T;
   double hole_R, hole_dR;
   double ice_y[IRN]; // Temperature for thermal calculation (C)
-  double ice_t[IRN], ice_du[IRN], ice_dv[IRN], ice_u[IRN], ice_v[IRN]; // temperature (C), strain: u_{radial,vertical}
-  double ice_r[IRN], ice_h[IRN], ice_z[IRN], ice_b[IRN], ice_d[IRN]; // stress (radial, hoop, z, shear rz, deviatoric, Pa)
+  double ice_t[IRN], ice_u[IRN+1], ice_v[IRN]; // temperature (C), strain: u_{radial,vertical}
+  double ice_r[IRN], ice_h[IRN], ice_z[IRN], ice_b[IRN]; // stress (radial, hoop, z, shear rz, Pa)
+  double ice_d[IRN]; // deviatory stress, Pa
   int ice_jr; // current hole wall slice
   bool start; // has not been opened yet
 };
@@ -106,6 +107,7 @@ public:
   const double ga=(1-2*si)/(2*(1-si));
   const double Yp=Yo/(1+si), Ym=Yo/(1-si);
   const double Yb=Yp/(1-2*si);
+  const double Ys=Yb*si;
   const double Yq=Yb*(1-si);
   const double dl=si/(1-si);
 
@@ -212,6 +214,17 @@ public:
     h=max(h_w, nu*k_w/Dh);
   }
 
+  double glen(double T){ // Glen's Law
+    double BT=2.4e-24; // Pa^-3 s^-1, near 0 C
+    { // my fit to temperature dependence
+      const double bk=8.617333262e-5, Tz=273.15;
+      double kt=1/(bk*(Tz+T));
+      BT=exp(T>-10?-56.152+0.46397/pow(kt-41.907, 2.4276):-20.5468-0.805838*kt);
+    }
+    BT=0; //TODO
+    return BT;
+  }
+
   hole(){
     cerr<<"Neumann stability criterion: dt<"<<neu()<<endl;
 
@@ -225,10 +238,12 @@ public:
       Tinf=temp(depth(i));
       for(int j=0; j<IRN; j++){
 	s[i].ice_y[j]=Tinf;
-	s[i].ice_du[j]=0, s[i].ice_dv[j]=0, s[i].ice_u[j]=0, s[i].ice_v[j]=0;
-	s[i].ice_r[j]=0, s[i].ice_h[j]=0, s[i].ice_z[j]=0, s[i].ice_b[j]=0, s[i].ice_d[j]=0;
-	s[i].ice_t[j]=Tinf;
+	s[i].ice_t[j]=Tinf; s[i].ice_u[j]=0, s[i].ice_v[j]=0;
+	s[i].ice_r[j]=0, s[i].ice_h[j]=0, s[i].ice_z[j]=0, s[i].ice_b[j]=0;
+	s[i].ice_d[j]=0;
       }
+
+      s[i].ice_u[IRN]=0;
       s[i].ice_jr=JR(0, s[i].ice_u);
     }
 
@@ -263,15 +278,15 @@ public:
   }
 
   double rJ(int j, double u[], int k){
-    return Ry*sq(j/(double) (IRN-1))-deo+u[max(j, k)];
+    return Ry*sq(j/(double) IRN)-deo+u[max(j, k)];
   }
 
   int JR(double r, double u[], int k = 0){
-    int j=min(IRN-1, (int) floor(sqrt(max(0., r+deo)/Ry)*(IRN-1)));
+    int j=min(IRN-1, (int) floor(sqrt(max(0., r+deo)/Ry)*(IRN)));
     if(strh){
       double uj=u[max(j, k)];
       if(uj<0){
-	for(; j<IRN-1;) if(rJ(++j, u, k)>r) break;
+	for(; j<IRN;) if(rJ(++j, u, k)>r) break;
 	j--;
       }
       else if(uj>0){
@@ -282,62 +297,37 @@ public:
   }
 
   double RJ(int j, double R, double u[], int k){
-    return max(R, Ry*sq(j/(double) (IRN-1))-deo+(strh?u[max(j, k)]:0));
+    return max(R, Ry*sq(j/(double) IRN)-deo+(strh?u[max(j, k)]:0));
   }
 
   double fRJ(double r[], int k, double R, double R0, double u[]){
-    if(k>=IRN-1) return r[IRN-1];
+    if(k>=IRN) return r[IRN];
     double rl=RJ(k, R0, u, k);
     double rh=RJ(k+1, R0, u, k);
     return rh>rl?(r[k]*(rh-R)+r[k+1]*(R-rl))/(rh-rl):r[k];
   }
 
-  double Rk(int i, int j){
-    return RJ(j, s[i].hole_R, s[i].ice_u, s[i].ice_jr);
+  double Rk(int i, int j) { // Radial coordinate of vertex (i, j)
+    if(i==0) return RJ(j, s[i].hole_R, s[i].ice_u, s[i].ice_jr);
+    else if(0<i && i<DSN){
+      int i_up = i - 1;
+      int i_dn = i;
+      double r_up = RJ(j, s[i_up].hole_R, s[i_up].ice_u, s[i_up].ice_jr);
+      double r_dn = RJ(j, s[i_dn].hole_R, s[i_dn].ice_u, s[i_dn].ice_jr);
+      return 0.5 * (r_up + r_dn);
+    }
+    else return max(Rz, Ry*sq(j/(double) IRN)-deo); // no slip at the bottom
   }
 
-  double Zk(int i, int j){
-    return DSI+(i+0.5)*DSH+(strh?s[i].ice_v[j]:0);
-  }
-
-  double df(double (&f)[DSN][IRN], int i, int j, int j1, double x, double y){
-    double dfr=0;
-
-    if(x!=0){
-      double dfx;
-      if(i==0 || j<s[i-1].ice_jr){
-	if(i+1<DSN && j>=s[i+1].ice_jr){
-	  if(i+2<DSN && j>=s[i+2].ice_jr)
-	    dfx=-3*f[i][j]+4*f[i+1][j]-f[i+2][j];
-	  else dfx=2*(f[i+1][j]-f[i][j]);
-	}
-	else dfx=0;
-      }
-      else if(i==DSN-1 || j<s[i+1].ice_jr){
-	if(i-1>=0 && j>=s[i-1].ice_jr){
-	  if(i-2>=0 && j>=s[i-2].ice_jr)
-	    dfx= 3*f[i][j]-4*f[i-1][j]+f[i-2][j];
-	  else dfx=2*(f[i][j]-f[i-1][j]);
-	}
-	else dfx=0;
-      }
-      else
-	dfx=f[i+1][j]-f[i-1][j];
-      dfr+=x*dfx;
+  double Zk(int i, int j) { // Vertical depth of vertex (i, j)
+    double vz = 0.0;
+    if (strh && i < DSN) {
+      int j1 = s[i].ice_jr;
+      int j_L = max(j1, min(IRN - 1, j - 1));
+      int j_R = max(j1, min(IRN - 1, j));
+      vz = 0.5 * (s[i].ice_v[j_L] + s[i].ice_v[j_R]);
     }
-
-    if(y!=0){
-      double dfy;
-      if(j==j1)
-	dfy=-3*f[i][j]+4*f[i][j+1]-f[i][j+2];
-      else if(j==IRN-1)
-	dfy= 3*f[i][j]-4*f[i][j-1]+f[i][j-2];
-      else
-	dfy=f[i][j+1]-f[i][j-1];
-      dfr+=y*dfy;
-    }
-
-    return dfr/2;
+    return DSI + i * DSH + vz;
   }
 
   void postFreeze(int i){
@@ -360,6 +350,63 @@ public:
     }
 
     for(int i=0; i<IRN; i++) y[i]=T[i];
+  }
+
+  struct DualCell {
+    double r_c, z_c, area, vol;
+    // Edge vectors (dz, -dr) for the 4 faces: 0=Left(U_ij), 1=Right(U_ij+1), 2=Top(V_ij), 3=Bottom(V_i+1j)
+    double nz[4], nr[4], r_f[4];
+  };
+
+  // Compute exact geometric metrics for quad cell C(i, j) from its 4 corner vertices
+  DualCell compute_cell_geom(int i, int j, double (&rk)[DSN+1][IRN+1], double (&zk)[DSN+1][IRN+1]) {
+    DualCell c;
+    // Vertices: TL=(i,j), TR=(i,j+1), BR=(i+1,j+1), BL=(i+1,j)
+    double rTL = rk[i][j],   zTL = zk[i][j];
+    double rTR = rk[i][j+1], zTR = zk[i][j+1];
+    double rBR = rk[i+1][j+1], zBR = zk[i+1][j+1];
+    double rBL = rk[i+1][j], zBL = zk[i+1][j];
+
+    /* // approximation (for no deformations)
+    c.r_c =0.25*(rTL+rTR+rBR+rBL);
+    c.z_c =0.25*(zTL+zTR+zBR+zBL);
+    c.area = 0.5*fabs((rBR-rTL)*(zBL-zTR)-(zBR-zTL)*(rBL-rTR));
+    c.vol  = 2.0*M_PI*c.r_c*c.area;
+    */
+
+    // Signed area (CCW in r-z plane: BL -> BR -> TR -> TL)
+    double cross0 = rBL*zBR - rBR*zBL;
+    double cross1 = rBR*zTR - rTR*zBR;
+    double cross2 = rTR*zTL - rTL*zTR;
+    double cross3 = rTL*zBL - rBL*zTL;
+    double signed_A = 0.5 * (cross0 + cross1 + cross2 + cross3);
+
+    c.area = fabs(signed_A);
+    if (c.area <= 0.0) {
+      cerr << "Zero-area cell at i=" << i << " j=" << j << endl;
+      exit(1);
+    }
+    c.r_c = fabs(((rBL + rBR)*cross0 + (rBR + rTR)*cross1 + (rTR + rTL)*cross2 + (rTL + rBL)*cross3) / (6.0 * signed_A));
+    c.vol = 2.0 * M_PI * c.r_c * c.area;
+
+    // Outward normal length vectors (dz, -dr) around perimeter (CCW in r-z plane)
+    // Face 0: Left (BL -> TL)
+    c.nz[0] = zTL-zBL; c.nr[0] = -(rTL-rBL); c.r_f[0] = 0.5*(rTL+rBL);
+    // Face 1: Right (TR -> BR)
+    c.nz[1] = zBR-zTR; c.nr[1] = -(rBR-rTR); c.r_f[1] = 0.5*(rTR+rBR);
+    // Face 2: Top (TL -> TR)
+    c.nz[2] = zTR-zTL; c.nr[2] = -(rTR-rTL); c.r_f[2] = 0.5*(rTL+rTR);
+    // Face 3: Bottom (BR -> BL)
+    c.nz[3] = zBL-zBR; c.nr[3] = -(rBL-rBR); c.r_f[3] = 0.5*(rBR+rBL);
+    return c;
+  }
+
+  template <double (segment::*field)[IRN]> inline double avg(int i, int j) const {
+    return 0.25 * ((s[i-1].*field)[j-1] + (s[i-1].*field)[j] + (s[i].*field)[j-1]   + (s[i].*field)[j]);
+  }
+
+  double avg(double (&x)[DSN+1][IRN+1], int i, int j){
+    return 0.25*(x[i-1][j-1]+x[i-1][j]+x[i][j]+x[i][j-1]);
   }
 
   void run(double dt, double vv, double fl, double rt){
@@ -412,13 +459,9 @@ public:
       double T0=0;
       int i=dhole;
       if(s[i].start){
+	s[i].ice_y[0]=T0;
 	s[i].hole_R=Ri; s[i].hole_dR=Ri-Rz; s[i].start=false;
 	s[i].hole_T=Ka; if(Ka<=0) cerr<<"Ka="<<Ka<<" Ri="<<Ri<<" tt="<<tt<<" dd="<<dd<<endl;
-
-	s[i].ice_y[0]=T0;
-	//int j1=JR(Ri, s[i].ice_u);
-	//s[i].ice_jr=j1;
-	//for(int j=0; j<=j1; j++) s[i].ice_t[j]=0;
       }
     }
 
@@ -621,32 +664,31 @@ public:
     }
 
     if(dfrm){
-      double dT[DSN][IRN]={0}, cr[DSN][IRN]={0}, ch[DSN][IRN]={0}, cz[DSN][IRN]={0}, cb[DSN][IRN]={0};
+      double dT[DSN][IRN]={0}, cr[DSN][IRN]={0}, ch[DSN][IRN]={0}, cz[DSN][IRN]={0}, cb[DSN+1][IRN+1]={0};
+      double du[DSN][IRN+1]={0}, dv[DSN][IRN]={0};
 
       for(int i=0; i<DSN; i++){
 	double & R = s[i].hole_R, dR=s[i].hole_dR;
 	double * y = s[i].ice_y;
 	double R0=R-dR, T0=0;
 
-	double * du = s[i].ice_du;
-	double * dv = s[i].ice_dv;
-	double * u = s[i].ice_u;
-	double * v = s[i].ice_v;
 	double * r = s[i].ice_r;
 	double * h = s[i].ice_h;
 	double * z = s[i].ice_z;
 	double * b = s[i].ice_b;
 	double * d = s[i].ice_d;
 
-	double T[IRN], To=T0, ro=0;
+	double * u = s[i].ice_u;
+	double * v = s[i].ice_v;
 	double * t = s[i].ice_t;
+	double T[IRN];
 
 	int j0=s[i].ice_jr, j1=JR(R, u, j0); s[i].ice_jr=j1;
-	for(int j=j1; j<IRN; j++) du[j]=0, dv[j]=0;
 
+	double Tn=0, rn=0, To=T0, ro=R>Rz?R:0;
 	if(i<=dhole){
-	  for(int i=j1, j=0; i<IRN; i++){
-	    double ri=RJ(i, R, u, j0);
+	  for(int k=j1, j=1; k<IRN; k++){
+	    double rk=RJ(k+1, R, u, j0);
 	    for(; j<IRN; j++){
 	      double rj, Tj;
 	      if(j<IRN-1){
@@ -655,561 +697,466 @@ public:
 	      }
 	      else rj=Ry, Tj=Tinf;
 
-	      if(rj>ri || j==IRN-1){
-		T[i]=(To*(rj-ri)+Tj*(ri-ro))/(rj-ro);
+	      if(rj>rk || j==IRN-1){
+		double Tk=rj>ro?(To*(rj-rk)+Tj*(rk-ro))/(rj-ro):Tj;
+		Tn+=(To*(ro+2*rk)+Tk*(2*ro+rk))*(rk-ro)/6;
+		rn+=(rk+ro)*(rk-ro)/2;
+		T[k]=rn>0?Tn/rn:Tk; To=Tk, ro=rk;
+		Tn=(To*(ro+2*rj)+Tj*(2*ro+rj))*(rj-ro)/6;
+		rn=(rj+ro)*(rj-ro)/2;
 		break;
 	      }
-	      else To=Tj, ro=rj;
+	      else{
+		Tn+=(To*(ro+2*rj)+Tj*(2*ro+rj))*(rj-ro)/6;
+		rn+=(rj+ro)*(rj-ro)/2;
+		To=Tj, ro=rj;
+	      }
 	    }
 	  }
-
-	  // u,r,z,h are given at exactly j except boundary bin,
-	  // where the values at Rj<R are given at R
 
 	  {
 	    if(R>R0){
-	      v[j1]=fRJ(v, j1, R, R0, u);
-	      r[j1]=fRJ(r, j1, R, R0, u);
-	      h[j1]=fRJ(h, j1, R, R0, u);
-	      z[j1]=fRJ(z, j1, R, R0, u);
-	      b[j1]=fRJ(b, j1, R, R0, u);
-	      t[j1]=fRJ(t, j1, R, R0, u);
-
 	      u[j1]=fRJ(u, j1, R, R0, u);
-	      for(int j=j0; j<j1; j++) u[j]=0, v[j]=0, r[j]=0, h[j]=0, z[j]=0, b[j]=0, d[j]=0, t[j]=T0;
+	      if(j1>j0){
+		for(int j=j0; j<j1; j++){
+		  u[j]=0, v[j]=0, r[j]=0, h[j]=0, z[j]=0, d[j]=0, t[j]=T0;
+		}
+		// zero newly exposed shear vertices (j0 < j <= j1) on top & bottom of layer i
+		for(int j=j0+1; j<=j1; j++){
+		  b[j]=0;
+		  if(i<DSN-1) s[i+1].ice_b[j]=0;
+		}
+	      }
 	    }
 	    else if(R<R0){
-	      double P0=r[j0];
+	      double P0=0;
 
 	      double Rn=RJ(j0, R, u, j0);
 	      double R1=RJ(j0+1, R0, u, j0);
-	      double sum=be*(t[j0+1]-T0)*(R0+Rn+R1)*(R0-Rn)/6;
+	      double den=sq(R1)-sq(Rn); if(den<=0) cerr<<"Big issue"<<endl;
+	      double f1=(sq(R0)-sq(Rn))/den, f2=(sq(R1)-sq(R0))/den;
 
 	      double u0=u[j0], v0=v[j0];
-	      for(int j=j0; j>=j1; j--){
-		double Rj=RJ(j, R, u, j1);
-		double dw=sum/Rj;
-		double er=Yp*dw/Rj;
-		u[j]=u0, v[j]=v0, r[j]=P0+er, h[j]=P0-er, z[j]=P0, b[j]=0, d[j]=0, t[j]=T0;
-		du[j]-=dw;
+	      for(int j=j1; j<j0; j++){
+		u[j]=u0, v[j]=v0, r[j]=P0, h[j]=P0, z[j]=P0, b[j]=0, d[j]=0, t[j]=T0;
+		if(i<DSN-1) s[i+1].ice_b[j]=0;
 	      }
+
+	      r[j0]=f1*P0+f2*r[j0];
+	      h[j0]=f1*P0+f2*h[j0];
+	      z[j0]=f1*P0+f2*z[j0];
+	      b[j0]=0; if(i<DSN-1) s[i+1].ice_b[j0]=0;
+	      d[j0]=0;
+	      t[j0]=f1*T0+f2*t[j0];
 	    }
 	  }
+
+	  for(int j=j1; j<IRN; j++) dT[i][j]=T[j]-t[j], t[j]=T[j];
 	}
+      }
 
-	for(int j=j1; j<IRN; j++){
-	  if(i<=dhole) dT[i][j]=T[j]-t[j], t[j]=T[j];
+      for(int i=0; i<DSN; i++){
+	double * r = s[i].ice_r;
+	double * h = s[i].ice_h;
+	double * z = s[i].ice_z;
+	double * d = s[i].ice_d;
+	double * t = s[i].ice_t;
 
+	for(int j=s[i].ice_jr; j<IRN; j++){
 	  double p=(r[j]+z[j]+h[j])/3;
-	  double sr=r[j]-p, sh=h[j]-p, sz=z[j]-p, sb=b[j];
+	  double sr=r[j]-p, sh=h[j]-p, sz=z[j]-p, sb=s[i].ice_b[j];
+	  if(i+1<DSN){ sb+=s[i+1].ice_b[j]; if(j+1<IRN) sb+=s[i+1].ice_b[j+1]; }
+	  if(j+1<IRN) sb+=s[i].ice_b[j+1]; sb/=4;
+
 	  double se=1.5*(sq(sr)+sq(sh)+sq(sz))+3*sq(sb);
 	  d[j]=sqrt(se); // True von Mises effective stress
 
-	  double BT=2.4e-24; // Pa^-3 s^-1, near 0 C
-	  { // my fit to temperature dependence
-	    const double bk=8.617333262e-5, Tz=273.15;
-	    double kt=1/(bk*(Tz+T[j]));
-	    BT=exp(T[j]>-10?-56.152+0.46397/pow(kt-41.907, 2.4276):-20.5468-0.805838*kt);
-	  }
-
-	  double gl=BT*1.5*se*dt; // Glen Law
+	  double gl=1.5*glen(t[j])*se*dt;
 	  gl/=(1+Yp*gl); // dt-relaxation
-	  gl=0; //TODO
 
 	  cr[i][j]=gl*sr;
 	  ch[i][j]=gl*sh;
 	  cz[i][j]=gl*sz;
+	}
+      }
+
+      for(int i=1; i<DSN; i++){
+	for(int j=max(s[i-1].ice_jr, s[i].ice_jr)+1; j<IRN; j++){
+	  // At active interior vertex (i, j):
+	  double rv=avg<&segment::ice_r>(i, j);
+	  double hv=avg<&segment::ice_h>(i, j);
+	  double zv=avg<&segment::ice_z>(i, j);
+	  double tv=avg<&segment::ice_t>(i, j);
+
+	  double p=(rv+hv+zv)/3;
+	  double sr=rv-p, sh=hv-p, sz=zv-p, sb=s[i].ice_b[j];
+
+	  // Von Mises effective stress squared (sigma_e^2) at vertex (i, j)
+	  double se=1.5*(sq(sr)+sq(sh)+sq(sz))+3*sq(sb);
+
+	  double gl=1.5*glen(tv)*se*dt;
+	  gl/=(1+Yp*gl); // dt-relaxation
+
 	  cb[i][j]=gl*sb;
 	}
       }
 
-      double rk[DSN][IRN], zk[DSN][IRN], iz[DSN][IRN], ir[DSN][IRN], jz[DSN][IRN], jr[DSN][IRN];
-      for(int i=0; i<DSN; i++) for(int j=0; j<IRN; j++) rk[i][j]=Rk(i, j), zk[i][j]=Zk(i, j);
+      double rk[DSN+1][IRN+1], zk[DSN+1][IRN+1];
+      for(int i=0; i<=DSN; i++) for(int j=0; j<=IRN; j++) rk[i][j]=Rk(i, j), zk[i][j]=Zk(i, j);
+
+      // normal stresses r, h, z and creep strains cr, ch, cz sit at cell centers (i+0.5, j+0.5)
+      //  radial  displacement u: on  vertical  cell faces (i+0.5, j)
+      // vertical displacement v: on horizontal cell faces (i, j+0.5)
+      //  sheer stress b and creep cb: on cell corners (i, j)
+      // bottom is fixed, so assume: v[DSN]=0 (not stored anywhere)
+
+      // Global DOF indexing:
+      // U(i, j) on vertical faces:   0 <= i < DSN,   0 <= j <= IRN  -> index = i*(IRN+1) + j
+      // V(i, j) on horizontal faces: 0 <= i <= DSN,  0 <= j < IRN   -> index = offset_V + i*IRN + j
+
+      const int num_U=DSN*(IRN+1), num_V=(DSN+1)*IRN, N_DOF=num_U+num_V;
+      auto idxU = [&](int i, int j) { return i*(IRN+1)+j; };
+      auto idxV = [&](int i, int j) { return num_U+i*IRN+j; };
+
+      bool fixt=false; // fixed v at top layer (true) or fixed r=-P_top (false)
+      bool fixb=true; // fixed u at last layer (no slip): bottom (true) or mid-layer (false) 
+
+      vector<TripletType> triplets;
+      triplets.reserve(N_DOF*12);
+      VectorType b = VectorType::Zero(N_DOF);
 
       for(int i=0; i<DSN; i++){
-	for(int j1=s[i].ice_jr, j=j1; j<IRN; j++){
-	  double zi=df(zk, i, j, j1, 1, 0);
-	  double zj=df(zk, i, j, j1, 0, 1);
-	  double ri=df(rk, i, j, j1, 1, 0);
-	  double rj=df(rk, i, j, j1, 0, 1);
-	  double JJ=zi*rj-zj*ri;
-	  if(JJ==0){
-	    iz[i][j]=1/DSH, ir[i][j]=0, jz[i][j]=0, jr[i][j]=1/rj;
-	    cerr<<"oh no! "<<zi<<" "<<rj<<" "<<zj<<" "<<ri<<" "<<i<<" "<<j<<endl;
+	for(int j=s[i].ice_jr; j<IRN; j++){
+	  DualCell c = compute_cell_geom(i, j, rk, zk);
+	  double invA = 1.0/c.area;
+
+	  // 8 local DOFs for cell (i,j):
+	  // 0: U(i,j), 1: U(i,j+1), 2: V(i,j), 3: V(i+1,j)  [primary normal faces]
+	  // 4: U(i-1,j), 5: U(i+1,j), 6: V(i,j-1), 7: V(i,j+1) [neighbor faces for tilted shear]
+	  int dof[4] = { idxU(i, j), idxU(i, j+1), idxV(i, j), idxV(i+1, j) };
+
+	  // Normal strain-displacement row vectors B_r, B_h, B_z (4 primary DOFs)
+	  // eps_rr = du_r/dr, eps_hh = u_r / r_c, eps_zz = du_z/dz
+	  double Br[4] = { // approximation, using only U(i,) on horizontal boundaries
+	    (c.nz[0] + 0.5*(c.nz[2] + c.nz[3])) * invA, // acts on U(i, j)
+	    (c.nz[1] + 0.5*(c.nz[2] + c.nz[3])) * invA, // acts on U(i, j+1)
+	    0.0,                                        // V(i, j) does not enter eps_rr
+	    0.0                                         // V(i+1, j) does not enter eps_rr
+	  };
+	  double Bh[4] = { 0.5/c.r_c, 0.5/c.r_c, 0.0, 0.0 };
+	  double Bz[4] = { // approximation, using only V(,j) on vertical boundaries
+	    0.0,                                        // U(i, j) does not enter eps_zz
+	    0.0,                                        // U(i, j+1) does not enter eps_zz
+	    (c.nr[2] + 0.5*(c.nr[0] + c.nr[1])) * invA, // acts on V(i, j)
+	    (c.nr[3] + 0.5*(c.nr[0] + c.nr[1])) * invA  // acts on V(i+1, j)
+	  };
+
+	  // Constitutive matrix D for normal components (r, h, z):  D_ii = Yq, D_ij = Ys
+	  double D[3][3] = { { Yq, Ys, Ys }, { Ys, Yq, Ys }, { Ys, Ys, Yq } };
+
+	  // Stiffness K_loc = B^T * D * B * vol  (automatically symmetric!)
+	  for (int a = 0; a < 4; ++a) {
+	    double Ba[3] = { Br[a], Bh[a], Bz[a] };
+	    for (int b_idx = 0; b_idx < 4; ++b_idx) {
+	      double Bb[3] = { Br[b_idx], Bh[b_idx], Bz[b_idx] };
+	      double val = 0.0;
+	      for (int p = 0; p < 3; ++p) for (int q = 0; q < 3; ++q) val += Ba[p]*D[p][q]*Bb[q];
+	      if (val != 0.0) triplets.push_back(TripletType(dof[a], dof[b_idx], val*c.vol));
+	    }
+
+	    // 1. Existing internal stress residual: -B^T * sigma^n * vol
+	    double f_exist = Ba[0]*s[i].ice_r[j] + Ba[1]*s[i].ice_h[j] + Ba[2]*s[i].ice_z[j];
+
+	    // Thermal + Creep RHS force: B^T * sigma_inelastic * vol
+	    // Note: sigma_inelastic = Yt * dT + Yp * creep
+	    double f_inel = (Ba[0]+Ba[1]+Ba[2])*(Yt*dT[i][j])+Yp*(Ba[0]*cr[i][j]+Ba[1]*ch[i][j]+Ba[2]*cz[i][j]);
+	    b[dof[a]] += (f_inel-f_exist)*c.vol;
 	  }
-	  else iz[i][j]=rj/JJ, ir[i][j]=-zj/JJ, jz[i][j]=-ri/JJ, jr[i][j]=zi/JJ;
+
+	  // Apply borehole/top water pressure -P directly on exposed faces of this cell!
+	  // Left face U(i,j) exposed to water hole:
+	  if (j == s[i].ice_jr && s[i].hole_R > Rz) {
+	    double P_wall = 0.0; // Total water pressure
+	    double area_face = 2.0*M_PI*c.r_f[0]*fabs(c.nz[0]);
+	    // Outward normal of ice points left (-r), so pressure pushes right (+r): +P_wall * area
+	    b[idxU(i, j)] += P_wall*area_face;
+	  }
+	  // Top face V(i,j) exposed to surface or stepped water shelf:
+	  if ((i==0 && !fixt) || (i>0 && j<s[i-1].ice_jr)) {
+	    double P_top = 0.0;
+	    double area_face = 2.0*M_PI*c.r_f[2]*fabs(c.nr[2]);
+	    // If cell (i-1, j) just melted on this step, unload_z[i-1][j] releases its old vertical stress
+	    // Outward normal of ice points up (-z), so pressure pushes down (+z): +P_top * area
+	    b[idxV(i, j)] += P_top*area_face;
+	  }
+	  // Bottom overhang face V(i+1,j) exposed to water below:
+	  if (i+1 < DSN && j < s[i+1].ice_jr) {
+	    double P_bot = 0.0;
+	    double area_face = 2.0*M_PI*c.r_f[3]*fabs(c.nr[3]);
+	    b[idxV(i+1, j)] -= P_bot*area_face;
+	  }
 	}
+
+	{
+	  int dof_out = idxU(i, IRN);
+	  double r_face = 0.5*(rk[i][IRN]+rk[i+1][IRN]);
+	  double dz_face = fabs(zk[i+1][IRN]-zk[i][IRN]);
+	  double area_face = 2.0*M_PI*r_face*dz_face;
+
+	  // Outward normal is +r, so sigma_rr = -Yp * u_r / r adds positive diagonal stiffness
+	  triplets.push_back(TripletType(dof_out, dof_out, (Yp/r_face)*area_face));
+	  // Balance existing radial stress and existing radial displacement at the outer wall
+	  b[dof_out] -= Yp * (s[i].ice_u[IRN] / r_face) * area_face;
+	}
+      }
+
+      if(fixb){
+	// Bottom bed radial no-slip traction at i = DSN (u_r = 0 at z_bed)
+	// Applies to interior vertical faces j1 < j < IRN (or j1 <= j <= IRN if hole is open at bed)
+	int j_start = (s[DSN-1].hole_R > Rz) ? s[DSN-1].ice_jr : s[DSN-1].ice_jr + 1;
+	for (int j = j_start; j <= IRN; ++j) {
+	  int dof_u = idxU(DSN - 1, j);
+    
+	  // Radial span of U(DSN-1, j)'s dual control volume (from cell center j-1 to cell center j)
+	  double r_left  = (j > s[DSN-1].ice_jr) ? 0.5 * (rk[DSN-1][j-1] + rk[DSN-1][j]) : rk[DSN-1][j];
+	  double r_right = (j < IRN)             ? 0.5 * (rk[DSN-1][j] + rk[DSN-1][j+1]) : rk[DSN-1][j];
+	  double area_bed = M_PI * (sq(r_right) - sq(r_left));
+
+	  double dz_bot = fabs(zk[DSN][j] - zk[DSN-1][j]);
+    
+	  // Adds positive symmetric stiffness (Yp / dz_bot) * area_bed to diagonal
+	  triplets.push_back(TripletType(dof_u, dof_u, (Yp / dz_bot) * area_bed));
+	}
+      }
+
+      // Unified Vertex Shear Assembly: handles 1, 2, 3, and 4 active quadrants at every vertex (i, j)
+      double G = 0.5 * Yp;
+
+      for (int i = 0; i <= DSN; ++i) {
+	// Skip top/bottom outer faces if fixed (or keep i=0 when !fixt)
+	if (i == 0 && fixt) continue;
+	if (i == DSN) continue; // bottom bed handled by fixb / V(DSN,j)=0
+
+	for (int j = 1; j < IRN; ++j) {
+	  // Check which of the 4 quadrants around vertex (i, j) are active solid ice:
+	  bool act[4] = {
+	    (i > 0   && j - 1 >= s[i-1].ice_jr), // 0: Top-Left     cell (i-1, j-1)
+	    (i > 0   && j     >= s[i-1].ice_jr), // 1: Top-Right    cell (i-1, j)
+	    (i < DSN && j - 1 >= s[i].ice_jr),   // 2: Bottom-Left  cell (i,   j-1)
+	    (i < DSN && j     >= s[i].ice_jr)    // 3: Bottom-Right cell (i,   j)
+	  };
+
+	  int n_act = act[0] + act[1] + act[2] + act[3];
+	  if (n_act == 0) continue; // Pure water vertex
+
+	  // Build dual control volume polygon around vertex (i, j) using cell centers where active,
+	  // and face/vertex midpoints where a quadrant is water:
+	  // Corner points of the dual control volume around (i, j):
+	  double r_tl = act[0] ? avg(rk, i, j)   : 0.5 * (rk[i][j] + (i > 0 ? rk[i-1][j] : rk[i][j]));
+	  double z_tl = act[0] ? avg(zk, i, j)   : 0.5 * (zk[i][j] + (i > 0 ? zk[i-1][j] : zk[i][j]));
+
+	  double r_tr = act[1] ? avg(rk, i, j+1) : 0.5 * (rk[i][j] + (i > 0 ? rk[i-1][j] : rk[i][j]));
+	  double z_tr = act[1] ? avg(zk, i, j+1) : 0.5 * (zk[i][j] + (i > 0 ? zk[i-1][j] : zk[i][j]));
+
+	  double r_br = act[3] ? avg(rk, i+1, j+1) : 0.5 * (rk[i][j] + (i < DSN ? rk[i+1][j] : rk[i][j]));
+	  double z_br = act[3] ? avg(zk, i+1, j+1) : 0.5 * (zk[i][j] + (i < DSN ? zk[i+1][j] : zk[i][j]));
+
+	  double r_bl = act[2] ? avg(rk, i+1, j) : 0.5 * (rk[i][j] + (i < DSN ? rk[i+1][j] : rk[i][j]));
+	  double z_bl = act[2] ? avg(zk, i+1, j) : 0.5 * (zk[i][j] + (i < DSN ? zk[i+1][j] : zk[i][j]));
+
+	  // Sum exact area and volume over the active quadrants only
+	  double area_act = 0.0;
+	  double rV = rk[i][j], zV = zk[i][j];
+	  if (act[0]) area_act += 0.5 * fabs((r_tl - rV)*(0.5*(zV+zk[i][j-1]) - 0.5*(zV+zk[i-1][j]))
+					     - (z_tl - zV)*(0.5*(rV+rk[i][j-1]) - 0.5*(rV+rk[i-1][j])));
+	  if (act[1]) area_act += 0.5 * fabs((r_tr - rV)*(0.5*(zV+zk[i-1][j]) - 0.5*(zV+zk[i][j+1]))
+					     - (z_tr - zV)*(0.5*(rV+rk[i-1][j]) - 0.5*(rV+rk[i][j+1])));
+	  if (act[3]) area_act += 0.5 * fabs((r_br - rV)*(0.5*(zV+zk[i][j+1]) - 0.5*(zV+zk[i+1][j]))
+					     - (z_br - zV)*(0.5*(rV+rk[i][j+1]) - 0.5*(rV+rk[i+1][j])));
+	  if (act[2]) area_act += 0.5 * fabs((r_bl - rV)*(0.5*(zV+zk[i+1][j]) - 0.5*(zV+zk[i][j-1]))
+					     - (z_bl - zV)*(0.5*(rV+rk[i+1][j]) - 0.5*(rV+rk[i][j-1])));
+
+	  if (area_act <= 0.0) continue;
+	  double vol_dual = 2.0 * M_PI * rV * area_act;
+
+	  // Compute du_r/dz from active U faces (U(i-1,j) above, U(i,j) below)
+	  // and du_z/dr from active V faces (V(i,j-1) left, V(i,j) right)
+	  bool has_U_top = (act[0] || act[1]);
+	  bool has_U_bot = (act[2] || act[3]);
+	  bool has_V_L   = (act[0] || act[2]);
+	  bool has_V_R   = (act[1] || act[3]);
+
+	  // Only include derivative terms where both sides of that derivative exist in active ice!
+	  // (If only one side exists, e.g., a horizontal shelf where U_top is missing, du_r/dz = 0
+	  // because sigma_rz = 0 on the free horizontal surface, while du_z/dr still couples V_L and V_R!)
+	  double B_rz[4] = { 0.0, 0.0, 0.0, 0.0 };
+	  int sdof[4] = {
+	    has_U_top ? idxU(i-1, j) : 0,
+	    has_U_bot ? idxU(i,   j) : 0,
+	    has_V_L   ? idxV(i, j-1) : 0,
+	    has_V_R   ? idxV(i,   j) : 0
+	  };
+
+	  if (has_U_top && has_U_bot) {
+	    double dz_u = 0.5 * fabs(zk[i+1][j] - zk[i-1][j]);
+	    if (dz_u > 0.0) { B_rz[0] = -1.0 / dz_u; B_rz[1] = 1.0 / dz_u; }
+	  }
+	  if (has_V_L && has_V_R) {
+	    double r_left  = 0.5 * (rk[i][j-1] + rk[i][j]);
+	    double r_right = 0.5 * (rk[i][j]   + rk[i][j+1]);
+	    double dr_v = r_right - r_left;
+	    if (dr_v > 0.0) { B_rz[2] = -1.0 / dr_v; B_rz[3] = 1.0 / dr_v; }
+	  }
+
+	  // Assemble symmetric stiffness + creep/stress residual
+	  for (int a = 0; a < 4; ++a) {
+	    if (B_rz[a] == 0.0) continue;
+	    for (int b_idx = 0; b_idx < 4; ++b_idx) {
+	      if (B_rz[b_idx] == 0.0) continue;
+	      triplets.push_back(TripletType(sdof[a], sdof[b_idx], G * B_rz[a] * B_rz[b_idx] * vol_dual));
+	    }
+	    // Only apply stored vertex shear stress/creep on fully internal vertices (n_act == 4),
+	    // since boundary vertices have zero shear traction (b = 0, cb = 0)
+	    if (n_act == 4) {
+	      b[sdof[a]] += B_rz[a] * (Yp * cb[i][j] - s[i].ice_b[j]) * vol_dual;
+	    }
+	  }
+	}
+      }
+
+      vector<bool> fixed(N_DOF, false);
+
+      // 1. Mark all inactive DOFs inside the open water hole (j < s[i].ice_jr) as fixed = 0
+      for (int i = 0; i < DSN; ++i) {
+	int j1 = s[i].ice_jr;
+	for (int j = 0; j < j1; ++j) {
+	  fixed[idxU(i, j)] = true;
+	  fixed[idxV(i, j)] = true;
+	}
+	// If hole is closed at layer i, pin centerline radial displacement U(i, j1) = 0
+	if (s[i].hole_R <= Rz) {
+	  fixed[idxU(i, j1)] = true;
+	}
+      }
+
+      // 2t. Top of ice (i = 0): no vertical penetration V(0, j) = 0
+      if(fixt) for (int j = 0; j < IRN; ++j) fixed[idxV(0, j)] = true;
+
+      // 2b. Bottom bed (i = DSN): no vertical penetration V(DSN, j) = 0
+      for (int j = 0; j < IRN; ++j) fixed[idxV(DSN, j)] = true;
+
+      // Optional radial no-slip on bottom cell layer: fixed[idxU(DSN-1, j)] = true;
+      if(!fixb) for (int j = 0; j <= IRN; ++j) fixed[idxU(DSN-1, j)] = true; // bottom bed
+
+      // 3. Filter triplets symmetrically BEFORE calling A.setFromTriplets()
+      vector<TripletType> sym_triplets;
+      sym_triplets.reserve(triplets.size()+N_DOF);
+
+      for (const auto& t : triplets) {
+	if (!fixed[t.row()] && !fixed[t.col()]) {
+	  sym_triplets.push_back(t);
+	}
+      }
+      for (int d = 0; d < N_DOF; ++d) {
+	if (fixed[d]) {
+	  sym_triplets.push_back(TripletType(d, d, 1.0));
+	  b[d] = 0.0;
+	}
+      }
+
+      SparseMatrixType A(N_DOF, N_DOF);
+      A.setFromTriplets(sym_triplets.begin(), sym_triplets.end());
+      A.makeCompressed();
+
+      Eigen::SimplicialLDLT<SparseMatrixType> solver;
+      solver.compute(A);
+      if(solver.info() != Eigen::Success){
+	cerr << "Decomposition failed!" << endl;
+	exit(1);
+      }
+
+      VectorType disp = solver.solve(b);
+      if(solver.info() != Eigen::Success){
+	cerr << "sad news: solving failed" << endl;
+	exit(1);
       }
 
       for(int i=0; i<DSN; i++){
-	for(int j1=s[i].ice_jr, j=j1-1; j>=0; j--){
-	  //ir[i][j]=ir[i][j1], iz[i][j]=iz[i][j1], jr[i][j]=jr[i][j1], jz[i][j]=jz[i][j1];
-	  ir[i][j]=NAN, iz[i][j]=NAN, jr[i][j]=NAN, jz[i][j]=NAN;
+	for(int j=s[i].ice_jr; j<IRN; j++) {
+	  du[i][j]=disp[idxU(i, j)], dv[i][j]=disp[idxV(i, j)];
+
+	  DualCell c = compute_cell_geom(i, j, rk, zk);
+	  double invA = 1.0/c.area;
+
+	  // 8 local DOFs for cell (i,j):
+	  // 0: U(i,j), 1: U(i,j+1), 2: V(i,j), 3: V(i+1,j)  [primary normal faces]
+	  // 4: U(i-1,j), 5: U(i+1,j), 6: V(i,j-1), 7: V(i,j+1) [neighbor faces for tilted shear]
+	  int dof[4] = { idxU(i, j), idxU(i, j+1), idxV(i, j), idxV(i+1, j) };
+
+	  // Normal strain-displacement row vectors B_r, B_h, B_z (4 primary DOFs)
+	  // eps_rr = du_r/dr, eps_hh = u_r / r_c, eps_zz = du_z/dz
+	  double Br[4] = { // approximation, using only U(i,) on horizontal boundaries
+	    (c.nz[0] + 0.5*(c.nz[2] + c.nz[3])) * invA, // acts on U(i, j)
+	    (c.nz[1] + 0.5*(c.nz[2] + c.nz[3])) * invA, // acts on U(i, j+1)
+	    0.0,                                        // V(i, j) does not enter eps_rr
+	    0.0                                         // V(i+1, j) does not enter eps_rr
+	  };
+	  double Bh[4] = { 0.5/c.r_c, 0.5/c.r_c, 0.0, 0.0 };
+	  double Bz[4] = { // approximation, using only V(,j) on vertical boundaries
+	    0.0,                                        // U(i, j) does not enter eps_zz
+	    0.0,                                        // U(i, j+1) does not enter eps_zz
+	    (c.nr[2] + 0.5*(c.nr[0] + c.nr[1])) * invA, // acts on V(i, j)
+	    (c.nr[3] + 0.5*(c.nr[0] + c.nr[1])) * invA  // acts on V(i+1, j)
+	  };
+
+	  // Cell-center normal stress update (0 <= i < DSN, s[i].ice_jr <= j < IRN)
+	  double eps_rr = Br[0]*disp[dof[0]]+Br[1]*disp[dof[1]];
+	  double eps_hh = Bh[0]*disp[dof[0]]+Bh[1]*disp[dof[1]];
+	  double eps_zz = Bz[2]*disp[dof[2]]+Bz[3]*disp[dof[3]];
+
+	  s[i].ice_r[j] += Yq*eps_rr+Ys*(eps_hh+eps_zz)-Yt*dT[i][j]-Yp*cr[i][j];
+	  s[i].ice_h[j] += Yq*eps_hh+Ys*(eps_rr+eps_zz)-Yt*dT[i][j]-Yp*ch[i][j];
+	  s[i].ice_z[j] += Yq*eps_zz+Ys*(eps_rr+eps_hh)-Yt*dT[i][j]-Yp*cz[i][j];
 	}
+	du[i][IRN]=disp[idxU(i, IRN)];
       }
 
-      bool iter=false;  // iterative solver
-      bool reba=true; // rebuild matrix A
+      for (int i = 1; i < DSN; ++i) {
+	int j_min = max(s[i-1].ice_jr, s[i].ice_jr)+1;
+	for (int j = j_min; j < IRN; ++j) {
+	  double B_rz[4];
 
-      if(iter) reba=true;
-      else{
-      	static double rkc[DSN][IRN] = {0};
-	static double zkc[DSN][IRN] = {0};
-	static int jrc[DSN] = {-1};
-	static uint steps_since_build = -1;
+	  // Dual control volume geometry connecting the 4 adjacent cell centers:
+	  // Top-Left C(i-1, j-1), Top-Right C(i-1, j), Bottom-Right C(i, j), Bottom-Left C(i, j-1)
+	  double r_tl = avg(rk, i, j),   z_tl = avg(zk, i, j);
+	  double r_tr = avg(rk, i, j+1), z_tr = avg(zk, i, j+1);
+	  double r_br = avg(rk, i+1, j+1), z_br = avg(zk, i+1, j+1);
+	  double r_bl = avg(rk, i+1, j), z_bl = avg(zk, i+1, j);
 
-	// reba = (steps_since_build >= 15);
+	  double area_dual = 0.5 * fabs((r_br - r_tl)*(z_bl - z_tr) - (z_br - z_tl)*(r_bl - r_tr));
+	  if (area_dual <= 0.0) continue;
+	  // double vol_dual = 2.0 * M_PI * rk[i][j] * area_dual;
+	  double invA = 1.0 / area_dual;
 
-	if(!reba){
-	  for (int i = 0; i < DSN; i++){
-	    int j1 = s[i].ice_jr;
-	    if(j1 != jrc[i]){
-	      reba = true;
-	      break;
-	    }
+	  // Outward normal length vectors (dz, -dr) of the dual quad:
+	  // 0: Left (V_i,j-1), 1: Right (V_i,j), 2: Top (U_i-1,j), 3: Bottom (U_i,j)
+	  double nz_L = z_tl - z_bl, nr_L = -(r_tl - r_bl);
+	  double nz_R = z_br - z_tr, nr_R = -(r_br - r_tr);
+	  double nz_T = z_tr - z_tl, nr_T = -(r_tr - r_tl);
+	  double nz_B = z_bl - z_br, nr_B = -(r_bl - r_br);
 
-	    double dr_local = rk[i][j1 + 1] - rk[i][j1];
-	    if(fabs(rk[i][j1] - rkc[i][j1]) > 0.05 * dr_local){
-	      reba = true;
-	      break;
-	    }
+	  // Engineering shear strain gamma_rz = du_r/dz + du_z/dr
+	  // DOFs: 0=U(i-1,j), 1=U(i,j), 2=V(i,j-1), 3=V(i,j)
+	  B_rz[0] = nr_T * invA; // du_r/dz from top vertical face U(i-1,j)
+	  B_rz[1] = nr_B * invA; // du_r/dz from bottom vertical face U(i,j)
+	  B_rz[2] = nz_L * invA; // du_z/dr from left horizontal face V(i,j-1)
+	  B_rz[3] = nz_R * invA; // du_z/dr from right horizontal face V(i,j)
 
-	    double dz_local = DSH;
-	    if(fabs(zk[i][j1] - zkc[i][j1]) > 0.05 * dz_local){
-	      reba = true;
-	      break;
-	    }
-	  }
-	}
+	  int sdof[4] = { idxU(i-1, j), idxU(i, j), idxV(i, j-1), idxV(i, j) };
 
-	if(reba){
-	  for (int i = 0; i < DSN; i++){
-	    jrc[i] = s[i].ice_jr;
-	    for (int j = s[i].ice_jr; j < IRN; j++){
-	      rkc[i][j] = rk[i][j];
-	      zkc[i][j] = zk[i][j];
-	    }
-	  }
-	  cerr<<"Rebuiling deformations matrix after "<<(int)steps_since_build<<" steps ... ";
-	  steps_since_build = 0;
-	}
-	else{
-	  steps_since_build++;
-	  // Only update rhs[0..1][i][j] with current dT and creep strains (cr, ch, cz, cb)
-	  // and populate VectorType b
-	}
-      }
-
-      const int n=2;
-      double ddr[DSN][IRN][5][5]={0};
-      double ddz[DSN][IRN][5][5]={0};
-
-      if(reba)
-      for(int i=0; i<DSN; i++){
-	for(int j1=s[i].ice_jr, j=j1; j<IRN; j++){
-	  double wir=ir[i][j]/2, wiz=iz[i][j]/2;
-	  double wjr=jr[i][j]/2, wjz=jz[i][j]/2;
-	  if(i==0 || j<s[i-1].ice_jr){
-	    if(i+1<DSN && j>=s[i+1].ice_jr){
-	      if(i+2<DSN && j>=s[i+2].ice_jr){
-		ddz[i][j][n+0][n]-=3*wiz;
-		ddz[i][j][n+1][n]+=4*wiz;
-		ddz[i][j][n+2][n]-=1*wiz;
-
-		ddr[i][j][n+0][n]-=3*wir;
-		ddr[i][j][n+1][n]+=4*wir;
-		ddr[i][j][n+2][n]-=1*wir;
-	      }
-	      else{
-		ddz[i][j][n+0][n]-=2*wiz;
-		ddz[i][j][n+1][n]+=2*wiz;
-
-		ddr[i][j][n+0][n]-=2*wir;
-		ddr[i][j][n+1][n]+=2*wir;
-	      }
-	    }
-	  }
-	  else if(i==DSN-1 || j<s[i+1].ice_jr){
-	    if(i-1>=0 && j>=s[i-1].ice_jr){
-	      if(i-2>=0 && j>=s[i-2].ice_jr){
-		ddz[i][j][n-0][n]+=3*wiz;
-		ddz[i][j][n-1][n]-=4*wiz;
-		ddz[i][j][n-2][n]+=1*wiz;
-
-		ddr[i][j][n-0][n]+=3*wir;
-		ddr[i][j][n-1][n]-=4*wir;
-		ddr[i][j][n-2][n]+=1*wir;
-	      }
-	      else{
-		ddz[i][j][n-1][n]-=2*wiz;
-		ddz[i][j][n-0][n]+=2*wiz;
-
-		ddr[i][j][n-1][n]-=2*wir;
-		ddr[i][j][n-0][n]+=2*wir;
-	      }
-	    }
-	  }
-	  else{
-	    ddz[i][j][n-1][n]-=wiz;
-	    ddz[i][j][n+1][n]+=wiz;
-
-	    ddr[i][j][n-1][n]-=wir;
-	    ddr[i][j][n+1][n]+=wir;
-	  }
-	  if(j==j1){
-	    ddz[i][j][n][n+0]-=3*wjz;
-	    ddz[i][j][n][n+1]+=4*wjz;
-	    ddz[i][j][n][n+2]-=1*wjz;
-
-	    ddr[i][j][n][n+0]-=3*wjr;
-	    ddr[i][j][n][n+1]+=4*wjr;
-	    ddr[i][j][n][n+2]-=1*wjr;
-	  }
-	  else if(j==IRN-1){
-	    ddz[i][j][n][n-0]+=3*wjz;
-	    ddz[i][j][n][n-1]-=4*wjz;
-	    ddz[i][j][n][n-2]+=1*wjz;
-
-	    ddr[i][j][n][n-0]+=3*wjr;
-	    ddr[i][j][n][n-1]-=4*wjr;
-	    ddr[i][j][n][n-2]+=1*wjr;
-	  }
-	  else{
-	    ddz[i][j][n][n-1]-=wjz;
-	    ddz[i][j][n][n+1]+=wjz;
-
-	    ddr[i][j][n][n-1]-=wjr;
-	    ddr[i][j][n][n+1]+=wjr;
-	  }
-	}
-      }
-
-      double d2dr2[DSN][IRN][5][5]={0};
-      double d2drz[DSN][IRN][5][5]={0};
-      double d2dz2[DSN][IRN][5][5]={0};
-
-      if(reba)
-      for(int i=1; i<DSN-1; i++){
-	for(int j1=s[i].ice_jr, j=j1+1; j<IRN-1; j++){
-	  double w;
-	  if(0<i && i<DSN-1){
-	    w=iz[i][j]/2;
-	    for(int di=-1; di<=2; di++) for(int dj=-2; dj<=2; dj++) d2dz2[i][j][n+di-1][n+dj]-=w*ddz[i-1][j][n+di][n+dj];
-	    for(int di=-2; di<=1; di++) for(int dj=-2; dj<=2; dj++) d2dz2[i][j][n+di+1][n+dj]+=w*ddz[i+1][j][n+di][n+dj];
-	    for(int di=-1; di<=2; di++) for(int dj=-2; dj<=2; dj++) d2drz[i][j][n+di-1][n+dj]-=w*ddr[i-1][j][n+di][n+dj];
-	    for(int di=-2; di<=1; di++) for(int dj=-2; dj<=2; dj++) d2drz[i][j][n+di+1][n+dj]+=w*ddr[i+1][j][n+di][n+dj];
-	    w=ir[i][j]/2;
-	    for(int di=-1; di<=2; di++) for(int dj=-2; dj<=2; dj++) d2dr2[i][j][n+di-1][n+dj]-=w*ddr[i-1][j][n+di][n+dj];
-	    for(int di=-2; di<=1; di++) for(int dj=-2; dj<=2; dj++) d2dr2[i][j][n+di+1][n+dj]+=w*ddr[i+1][j][n+di][n+dj];
-	  }
-
-	  if(j1<j && j<IRN-1){
-	    w=jz[i][j]/2;
-	    for(int di=-2; di<=2; di++) for(int dj=-1; dj<=2; dj++) d2dz2[i][j][n+di][n+dj-1]-=w*ddz[i][j-1][n+di][n+dj];
-	    for(int di=-2; di<=2; di++) for(int dj=-2; dj<=1; dj++) d2dz2[i][j][n+di][n+dj+1]+=w*ddz[i][j+1][n+di][n+dj];
-	    for(int di=-2; di<=2; di++) for(int dj=-1; dj<=2; dj++) d2drz[i][j][n+di][n+dj-1]-=w*ddr[i][j-1][n+di][n+dj];
-	    for(int di=-2; di<=2; di++) for(int dj=-2; dj<=1; dj++) d2drz[i][j][n+di][n+dj+1]+=w*ddr[i][j+1][n+di][n+dj];
-	    w=jr[i][j]/2;
-	    for(int di=-2; di<=2; di++) for(int dj=-1; dj<=2; dj++) d2dr2[i][j][n+di][n+dj-1]-=w*ddr[i][j-1][n+di][n+dj];
-	    for(int di=-2; di<=2; di++) for(int dj=-2; dj<=1; dj++) d2dr2[i][j][n+di][n+dj+1]+=w*ddr[i][j+1][n+di][n+dj];
-	  }
-	}
-      }
-
-      double rhs[2][DSN][IRN]={0}; // 2: {u_r/2, u_z}
-      double lhs[2][DSN][IRN][2][5][5]={0};
-      double eps=0.01, abd[5]={1, -4, 6, -4, 1}; // artificial biharmonic dissipation
-
-      for(int i=1; i<DSN-1; i++){
-	for(int j1=s[i].ice_jr, j=j1+1; j<IRN-1; j++)
-	  //if(rk[i][j] >= max(s[i-1].hole_R, s[i+1].hole_R)){
-	  if(j > max(s[i-1].ice_jr, s[i+1].ice_jr)){
-	  double wir=ir[i][j], wjr=jr[i][j];
-	  double wiz=iz[i][j], wjz=jz[i][j];
-
-	  rhs[0][i][j]=Yt*df(dT, i, j, j1, wir, wjr)+
-	    Yp*(df(cr, i, j, j1, wir, wjr)+df(cb, i, j, j1, wiz, wjz)+(cr[i][j]-ch[i][j])/rk[i][j]);
-
-	  rhs[1][i][j]=Yt*df(dT, i, j, j1, wiz, wjz)+ //-rho_i*g
-	    Yp*(df(cb, i, j, j1, wir, wjr)+df(cz, i, j, j1, wiz, wjz)+cb[i][j]/rk[i][j]);
-
-	  if(reba){
-	  for(int di=-2; di<=2; di++) for(int dj=-2; dj<=2; dj++){
-	      lhs[0][i][j][0][n+di][n+dj]+=Yq*(rk[i][j]*d2dr2[i][j][n+di][n+dj]+3*ddr[i][j][n+di][n+dj])+
-		Yp/2*rk[i][j]*d2dz2[i][j][n+di][n+dj];
-	      lhs[0][i][j][1][n+di][n+dj]+=Yb/2*d2drz[i][j][n+di][n+dj];
-
-	      lhs[1][i][j][1][n+di][n+dj]+=Yp/2*(d2dr2[i][j][n+di][n+dj]+ddr[i][j][n+di][n+dj]/rk[i][j])+
-		Yq*d2dz2[i][j][n+di][n+dj];
-	      lhs[1][i][j][0][n+di][n+dj]+=Yb/2*(2*ddz[i][j][n+di][n+dj]+rk[i][j]*d2drz[i][j][n+di][n+dj]);
-	    }
-
-	  if(j>j1+1 && j<IRN-2){
-	    double dri=eps*sq(jr[i][j]);
-	    for(int dj=-2; dj<=2; dj++){
-	      lhs[0][i][j][0][n][n+dj]-=dri*abd[n+dj]*Yq*rk[i][j];
-	      lhs[1][i][j][1][n][n+dj]-=dri*abd[n+dj]*Yp/2;
-	    }
-	  }
-	  }
-	}
-      }
-
-      double P0=0; // stress at boundary (=-pressure)
-      for(int i=1; i<DSN-1; i++){ // inner wall / hole center
-	int j=s[i].ice_jr;
-	if(s[i].hole_R>Rz){ // open hole
-	  rhs[0][i][j]=P0-s[i].ice_r[j]+Yt*dT[i][j]+Yp*cr[i][j]; // r=-P
-	  rhs[1][i][j]=-s[i].ice_b[j]+Yp*cb[i][j];             // b=0
-	  if(reba)
-	  for(int di=-2; di<=2; di++) for(int dj=-2; dj<=2; dj++){
-	      lhs[0][i][j][0][n+di][n+dj]+=Yq*rk[i][j]*ddr[i][j][n+di][n+dj]+Yb*(di==0&&dj==0?1:0);
-	      lhs[0][i][j][1][n+di][n+dj]+=Yb*si*ddz[i][j][n+di][n+dj];
-	      lhs[1][i][j][0][n+di][n+dj]+=Yp/2*rk[i][j]*ddz[i][j][n+di][n+dj];
-	      lhs[1][i][j][1][n+di][n+dj]+=Yp/2*ddr[i][j][n+di][n+dj];
-	    }
-	}
-	else{ // closed hole
-	  rhs[0][i][j]=0; // du/dr=0
-	  rhs[1][i][j]=0; // dv/dr=0
-
-	  if(reba)
-	  for(int di=-2; di<=2; di++) for(int dj=-2; dj<=2; dj++){
-	      lhs[0][i][j][0][n+di][n+dj]+=Yp*ddr[i][j][n+di][n+dj];
-	      lhs[1][i][j][1][n+di][n+dj]+=Yq*ddr[i][j][n+di][n+dj];
-	    }
-	}
-
-	j=IRN-1;
-	{ // outer wall
-	  rhs[0][i][j]=Yt*dT[i][j]+Yp*cr[i][j]; // r+Yp*(u*rk)=0
-	  rhs[1][i][j]=Yp*cb[i][j];             // b=0
-	  if(reba)
-	  for(int di=-2; di<=2; di++) for(int dj=-2; dj<=2; dj++){
-	      lhs[0][i][j][0][n+di][n+dj]+=Yq*(rk[i][j]*ddr[i][j][n+di][n+dj]+(di==0&&dj==0?2:0));
-	      lhs[0][i][j][1][n+di][n+dj]+=Yb*si*ddz[i][j][n+di][n+dj];
-	      lhs[1][i][j][0][n+di][n+dj]+=Yp/2*rk[i][j]*ddz[i][j][n+di][n+dj];
-	      lhs[1][i][j][1][n+di][n+dj]+=Yp/2*ddr[i][j][n+di][n+dj];
-	    }
-	}
-      }
-
-      for(int i=1; i<DSN-1; i++){ // top of ice and horizontal shelf surfaces
-	for(int j1=s[i].ice_jr, j=j1+1; j<IRN-1; j++){
-	  //if(i==0 || rk[i][j] < max(s[i-1].hole_R, s[i+1].hole_R)){
-	  if(i==0 || j <= max(s[i-1].ice_jr, s[i+1].ice_jr)){
-	    rhs[0][i][j]=-s[i].ice_b[j]+Yp*cb[i][j]; // b=0
-	    rhs[1][i][j]=P0-s[i].ice_z[j]+Yt*dT[i][j]+Yp*cz[i][j]; // z=-P
-	    if(reba)
-	    for(int di=-2; di<=2; di++) for(int dj=-2; dj<=2; dj++){
-		lhs[0][i][j][0][n+di][n+dj]+=Yp/2*rk[i][j]*ddz[i][j][n+di][n+dj];
-		lhs[0][i][j][1][n+di][n+dj]+=Yp/2*ddr[i][j][n+di][n+dj];
-		lhs[1][i][j][0][n+di][n+dj]+=Yb*si*((di==0&&dj==0?2:0)+rk[i][j]*ddr[i][j][n+di][n+dj]);
-		lhs[1][i][j][1][n+di][n+dj]+=Yq*ddz[i][j][n+di][n+dj];
-	      }
-	  }
-	}
-      }
-
-      if(true){ // top of ice
-	int i=0;
-	for(int j1=s[i].ice_jr, j=j1; j<IRN; j++){
-	  rhs[0][i][j]=0; // u=0 (no slip)
-	  rhs[1][i][j]=0; // v=0
-
-	  if(reba){
-	  lhs[0][i][j][0][n][n]+=Yp;
-	  lhs[1][i][j][1][n][n]+=Yp;
-	  }
-	}
-      }
-
-      { // bottom of ice
-	int i=DSN-1;
-	for(int j1=s[i].ice_jr, j=j1; j<IRN; j++){
-	  rhs[0][i][j]=0; // u=0 (no slip)
-	  rhs[1][i][j]=0; // v=0
-
-	  if(reba){
-	  lhs[0][i][j][0][n][n]+=Yp;
-	  lhs[1][i][j][1][n][n]+=Yp;
-	  }
-	}
-      }
-
-      {
-	int idx[DSN][IRN]={-1}, num=0;
-	for(int i=0; i<DSN; i++) for(int j=0; j<IRN; j++, num++) idx[i][j]=num;
-
-	VectorType b = VectorType::Zero(2*num);
-	vector<TripletType> triplet_list;
-	triplet_list.reserve(num * 25 * 4);
-
-	for(int i=0; i<DSN; i++){
-	  int j1=s[i].ice_jr;
-	  for(int j=0; j<j1; j++){
-	    b[0+2*idx[i][j]]=0;
-	    b[1+2*idx[i][j]]=0;
-	    if(reba){
-	    triplet_list.push_back(TripletType(0+2*idx[i][j], 0+2*idx[i][j], Yp));
-	    triplet_list.push_back(TripletType(1+2*idx[i][j], 1+2*idx[i][j], Yp));
-	    triplet_list.push_back(TripletType(0+2*idx[i][j], 0+2*idx[i][j+1], -Yp));
-	    triplet_list.push_back(TripletType(1+2*idx[i][j], 1+2*idx[i][j+1], -Yp));
-	    }
-	  }
-	  for(int j=j1; j<IRN; j++){
-	    b[0+2*idx[i][j]]=rhs[0][i][j];
-	    b[1+2*idx[i][j]]=rhs[1][i][j];
-
-	    if(reba)
-	    for(int di=-2; di<=2; di++){
-	      int ni=i+di;
-	      if(ni>=0 && ni<DSN){
-		int j1n=s[ni].ice_jr;
-		for(int dj=-2; dj<=2; dj++){
-		  int nj=j+dj;
-		  if(nj>=j1n && nj<IRN){
-		    double w00=lhs[0][i][j][0][n+di][n+dj];
-		    double w01=lhs[0][i][j][1][n+di][n+dj];
-		    double w10=lhs[1][i][j][0][n+di][n+dj];
-		    double w11=lhs[1][i][j][1][n+di][n+dj];
-		    if(w00!=0) triplet_list.push_back(TripletType(0+2*idx[i][j], 0+2*idx[ni][nj], w00));
-		    if(w01!=0) triplet_list.push_back(TripletType(0+2*idx[i][j], 1+2*idx[ni][nj], w01));
-		    if(w10!=0) triplet_list.push_back(TripletType(1+2*idx[i][j], 0+2*idx[ni][nj], w10));
-		    if(w11!=0) triplet_list.push_back(TripletType(1+2*idx[i][j], 1+2*idx[ni][nj], w11));
-		  }
-		}
-	      }
-	    }
-	  }
-	}
-
-	double ww[DSN][IRN], uu[DSN][IRN], vv[DSN][IRN];
-
-	if(iter){
-	  Eigen::BiCGSTAB<SparseMatrixType, Eigen::IncompleteLUT<double>> solver;
-	  solver.preconditioner().setDroptol(1e-4);
-	  solver.preconditioner().setFillfactor(10);
-	  solver.setTolerance(1e-8).setMaxIterations(500);
-
-	  SparseMatrixType A(2*num, 2*num);
-	  A.setFromTriplets(triplet_list.begin(), triplet_list.end());
-	  A.makeCompressed();
-	  solver.compute(A);
-
-	  if(solver.info() != Eigen::Success){
-	    cerr << "Preconditioner failed!" << endl;
-	    exit(1);
-	  }
-
-	  static VectorType displacements = VectorType::Zero(2*num);
-	  displacements = solver.solveWithGuess(b, displacements);
-
-	  if(solver.info() != Eigen::Success){
-	    cerr << "BiCGSTAB failed to converge after " << solver.iterations() 
-		 << " iterations (error: " << solver.error() << ")" << endl;
-	    exit(1);
-	  }
-
-	  for(int i=0; i<DSN; i++){
-	    for(int j1=s[i].ice_jr, j=0; j<IRN; j++){
-	      ww[i][j]=displacements[0+2*idx[i][j]]; uu[i][j]=ww[i][j]*rk[i][j];
-	      vv[i][j]=displacements[1+2*idx[i][j]];
-	      if(i==DSN-1) if(sqrt(sq(uu[i][j])+sq(vv[i][j]))>1.e-10) cerr<<i<<" "<<j<<" "<<uu[i][j]<<" "<<vv[i][j]<<endl;
-	    }
-	  }
-	}
-	else{
-	  static Eigen::SparseLU<SparseMatrixType> solver;
-
-	  if(reba){
-	    SparseMatrixType A(2*num, 2*num);
-	    A.setFromTriplets(triplet_list.begin(), triplet_list.end());
-	    A.makeCompressed();
-	    solver.compute(A);
-
-	    if(solver.info() != Eigen::Success){
-	      cerr << "sad news: decomposition failed :(" << solver.lastErrorMessage() << endl;
-	      exit(1);
-	    }
-
-	    cerr << "System solved successfully!" << endl;
-	  }
-
-	  VectorType displacements = solver.solve(b);
-
-	  if(solver.info() != Eigen::Success){
-	    cerr << "sad news: solving failed" << endl;
-	    exit(1);
-	  }
-
-	  for(int i=0; i<DSN; i++){
-	    for(int j1=s[i].ice_jr, j=0; j<IRN; j++){
-	      ww[i][j]=displacements[0+2*idx[i][j]]; uu[i][j]=ww[i][j]*rk[i][j];
-	      vv[i][j]=displacements[1+2*idx[i][j]];
-	      if(i==DSN-1) if(sqrt(sq(uu[i][j])+sq(vv[i][j]))>1.e-10) cerr<<i<<" "<<j<<" "<<uu[i][j]<<" "<<vv[i][j]<<endl;
-	    }
-	  }
-	}
-
-	for(int i=0; i<DSN; i++){
-	  double * du = s[i].ice_du;
-	  double * dv = s[i].ice_dv;
-	  double * u = s[i].ice_u;
-	  double * v = s[i].ice_v;
-	  double * r = s[i].ice_r;
-	  double * h = s[i].ice_h;
-	  double * z = s[i].ice_z;
-	  double * b = s[i].ice_b;
-	  double * d = s[i].ice_d;
-
-	  for(int j1=s[i].ice_jr, j=j1; j<IRN; j++){
-	    du[j]+=uu[i][j];
-	    dv[j]+=vv[i][j];
-
-	    double wir=ir[i][j], wjr=jr[i][j];
-	    double wiz=iz[i][j], wjz=jz[i][j];
-
-	if(true){
-	  r[j]+=Yq*rk[i][j]*df(ww, i, j, j1, wir, wjr)+Yb*(ww[i][j]+si*df(vv, i, j, j1, wiz, wjz))-Yt*dT[i][j]-Yp*cr[i][j];
-	  h[j]+=Yb*(ww[i][j]+si*(rk[i][j]*df(ww, i, j, j1, wir, wjr)+df(vv, i, j, j1, wiz, wjz)))-Yt*dT[i][j]-Yp*ch[i][j];
-	  z[j]+=Yq*df(vv, i, j, j1, wiz, wjz)+Yb*si*(2*ww[i][j]+rk[i][j]*df(ww, i, j, j1, wir, wjr))-Yt*dT[i][j]-Yp*cz[i][j];
-	  b[j]+=Yp/2*(rk[i][j]*df(ww, i, j, j1, wiz, wjz)+df(vv, i, j, j1, wir, wjr))-Yp*cb[i][j];
-	}
-	else{
-	  r[j]+=Yq*df(uu, i, j, j1, wir, wjr)+Yb*si*(ww[i][j]+df(vv, i, j, j1, wiz, wjz))-Yt*dT[i][j]-Yp*cr[i][j];
-	  h[j]+=Yq*ww[i][j]+Yb*si*(df(uu, i, j, j1, wir, wjr)+df(vv, i, j, j1, wiz, wjz))-Yt*dT[i][j]-Yp*ch[i][j];
-	  z[j]+=Yq*df(vv, i, j, j1, wiz, wjz)+Yb*si*(ww[i][j]+df(uu, i, j, j1, wir, wjr))-Yt*dT[i][j]-Yp*cz[i][j];
-	  b[j]+=Yp/2*(df(uu, i, j, j1, wiz, wjz)+df(vv, i, j, j1, wir, wjr))-Yp*cb[i][j];
-	}
-	  }
-	}
-
-
-	if(false){
-      double P0=0; // stress at boundary (=-pressure)
-      for(int i=1; i<DSN-1; i++){ // inner wall / hole center
-	int j=s[i].ice_jr;
-	double & R = s[i].hole_R, dR=s[i].hole_dR;
-	double R0=R-dR, T0=0;
-
-	if(s[i].hole_R>Rz){ // open hole
-	  s[i].ice_r[j]=P0; // r=-P
-	  s[i].ice_b[j]=0;  // b=0
-	}
-      }
-
-      for(int i=1; i<DSN-1; i++){ // top of ice and horizontal shelf surfaces
-	double & R = s[i].hole_R, dR=s[i].hole_dR;
-	double R0=R-dR, T0=0;
-	for(int j1=s[i].ice_jr, j=j1+1; j<IRN-1; j++){
-	  //if(i==0 || rk[i][j] < max(s[i-1].hole_R, s[i+1].hole_R)){
-	  if(i==0 || j <= max(s[i-1].ice_jr, s[i+1].ice_jr)){
-	    s[i].ice_b[j]=0;  // b=0
-	    s[i].ice_z[j]=P0; // z=-P
-	  }
-	}
-      }
+	  // Vertex shear stress update (1 <= i < DSN, j_min <= j < IRN)
+	  double gamma_rz = B_rz[0]*disp[sdof[0]]+B_rz[1]*disp[sdof[1]]+B_rz[2]*disp[sdof[2]]+B_rz[3]*disp[sdof[3]];
+	  s[i].ice_b[j] += 0.5*Yp*gamma_rz-Yp*cb[i][j];
 	}
       }
 
@@ -1219,8 +1166,6 @@ public:
 	double * y = s[i].ice_y;
 	double R0=R-dR;
 
-	double * du = s[i].ice_du;
-	double * dv = s[i].ice_dv;
 	double * u = s[i].ice_u;
 	double * v = s[i].ice_v;
 	double * r = s[i].ice_r;
@@ -1254,8 +1199,6 @@ public:
 	double & R = s[i].hole_R;
 	double * y = s[i].ice_y;
 
-	double * du = s[i].ice_du;
-	double * dv = s[i].ice_dv;
 	double * u = s[i].ice_u;
 	double * v = s[i].ice_v;
 	double * r = s[i].ice_r;
@@ -1298,7 +1241,7 @@ public:
 	  { // check bin boundaries
 	    for(int j=j1; j<IRN; j++){
 	      const double q=0.1;
-	      double vj=dv[j], uj=du[j], w;
+	      double vj=dv[i][j], uj=du[i][j], w;
 	      int err=0;
 	      if(uj<0){
 		w=j>j1?vr[j-1]-vr[j]:vr[j]-vr[j+1];
@@ -1310,11 +1253,13 @@ public:
 	      }
 	      if(err>0){
 		cerr<<"Bin boundary error: "<<i<<" "<<j<<" "<<j1<<" "<<err<<" "<<uj<<" "<<w<<endl;
-		if(strh) vj*=q*w/uj, uj=q*w; // comment out here to use du[j] directly
+		if(strh) vj*=q*w/uj, uj=q*w; // comment out here to use du[i][j] directly
 	      }
 	      u[j]+=uj;
 	      v[j]+=vj;
 	    } // TODO: move this to before stresses are incremented (to scale them as needed as well)
+	    u[IRN] += du[i][IRN];
+
 	    if(u[j1]>dex){
 	      dex=u[j1];
 	      if(dex>deo) cerr<<"Max grid compression buffer exceeded: "<<dex<<" "<<deo<<endl;
@@ -1323,7 +1268,7 @@ public:
 	}
 
 	if(R>Rz){
-	  if(strh) R+=du[j1];
+	  if(strh) R+=du[i][j1];
 	  if(R<Rz){
 	    R=Rz;
 	    postFreeze(i);
@@ -1354,8 +1299,6 @@ public:
 	static int count=0;
 	if(count<0){
       	for(int i=0; i<DSN; i++){
-	  double * du = s[i].ice_du;
-	  double * dv = s[i].ice_dv;
 	  double * u = s[i].ice_u;
 	  double * v = s[i].ice_v;
 	  double * r = s[i].ice_r;
@@ -1366,7 +1309,7 @@ public:
 
 	  cout<<"AA "<<count<<" "<<i<<" "<<s[i].ice_jr<<endl;
 	  for(int j1=s[i].ice_jr, j=j1; j<IRN; j++){
-	    cout<<"OO "<<count<<" "<<i<<" "<<j<<" "<<du[j]<<" "<<dv[j]<<" "<<u[j]<<" "<<v[j]<<" "<<r[j]<<" "<<h[j]<<" "<<z[j]<<" "<<b[j]<<endl;
+	    cout<<"OO "<<count<<" "<<i<<" "<<j<<" "<<du[i][j]<<" "<<dv[i][j]<<" "<<u[j]<<" "<<v[j]<<" "<<r[j]<<" "<<h[j]<<" "<<z[j]<<" "<<b[j]<<endl;
 	  }
 	}
 	count++;
