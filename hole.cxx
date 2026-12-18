@@ -146,7 +146,7 @@ public:
     double a=par[1]*par[3];
     double b=(par[1]*par[2]+par[0]*par[3])*dx;
     double c=par[0]*par[2]*dx*dx-1;
-    double D=sqrt(abs(b*b-4*a*c));
+    double D=sqrt(fabs(b*b-4*a*c));
     double fit=(-b+D)/(2*a)+par[5];
     return fit;
   }
@@ -1035,7 +1035,7 @@ public:
 	      }
 	      if(err>0){
 		cerr<<"Bin boundary error: "<<i<<" "<<j<<" "<<j1<<" "<<err<<" "<<v<<" "<<w<<endl;
-		v=q*w; // comment out here to use du[j] directly
+		if(strh) v=q*w; // comment out here to use du[j] directly
 	      }
 	      u[j]+=v;
 	    }
@@ -1047,7 +1047,7 @@ public:
 	}
 
 	if(R>Rz){
-	  R+=du[j1];
+	  if(strh) R+=du[j1];
 	  if(R<Rz){
 	    R=Rz;
 	    postFreeze(i);
