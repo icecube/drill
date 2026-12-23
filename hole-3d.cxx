@@ -14,7 +14,7 @@ using namespace std;
 #define DHI 20  // initial payout depth, m
 #define DSI 40  // initial hole depth, m
 #define DSH 10  // height of the depth slice, m
-#define DSN 20 // number of Depth Slices
+#define DSN 280 // number of Depth Slices
 #define IRN 200 // Number of Radii in Ice
 
 #define HSL DSH // length of surface hose segment
@@ -24,7 +24,7 @@ const double hour=3600;
 const double L=DSH*0;  // extension of nozzle beyond tabulated depth
 const bool only=false; // drill-only, no bulk ice, no hose simulation
 const bool dfrm=true;  // calculate deformations
-const bool strh=false; // update coordinates after stretch
+const bool strh=true; // update coordinates after stretch
 const double deo=0.05; // m, compression buffer
 double dex=0; // max deo needed
 
@@ -32,7 +32,7 @@ struct segment{
   double hose_T;
   double hflo_H; // heat flow through hose (into the water)
   double hole_T;
-  double hole_R, hole_dR;
+  double hole_P, hole_R, hole_dR;
   double ice_y[IRN]; // Temperature for thermal calculation (C)
   double ice_t[IRN], ice_u[IRN+1], ice_v[IRN]; // temperature (C), strain: u_{radial,vertical}
   double ice_r[IRN], ice_h[IRN], ice_z[IRN], ice_b[IRN]; // stress (radial, hoop, z, shear rz, Pa)
@@ -44,7 +44,7 @@ struct segment{
 ostream& operator<<(ostream& out, const segment& a){
   double T0=a.ice_y[0];
   int j0=a.ice_jr;
-  out<<a.hose_T<<" "<<(T0<0?T0:a.hole_T)<<" "<<a.hole_R<<" "<<a.ice_u[j0]<<" "<<a.ice_v[j0]<<" "<<a.ice_r[j0];
+  out<<a.hose_T<<" "<<(T0<0?T0:a.hole_T)<<" "<<a.hole_R<<" "<<a.ice_u[j0]<<" "<<a.ice_v[j0]<<" "<<a.hole_P<<" "<<a.ice_r[j0];
   return out;
 }
 
@@ -87,7 +87,7 @@ public:
   double tt=0;   // time since start
 
   const double dtt=hour/20; // time-delta (s) between printouts
-  const int tti=1;   // depth slice for bulk ice printout
+  const int tti=150;   // depth slice for bulk ice printout
   double ttl=0;  // time of the last printout
 
   double A;  // m^2 cross-sectional area of the flow region between the hose and hole wall
@@ -221,7 +221,7 @@ public:
       double kt=1/(bk*(Tz+T));
       BT=exp(T>-10?-56.152+0.46397/pow(kt-41.907, 2.4276):-20.5468-0.805838*kt);
     }
-    BT=0; //TODO
+    // BT=0; //TODO
     return BT;
   }
 
@@ -232,6 +232,7 @@ public:
       s[i].start=true;
       s[i].hose_T=0;
       s[i].hole_T=0;
+      s[i].hole_P=0;
       s[i].hole_R=Rz;
       s[i].hole_dR=0;
 
@@ -517,9 +518,6 @@ public:
       }
     }
 
-    double res[DSN] = {0};
-    double tos[DSN] = {0};
-
     double U=0; // water flow rate between cells: up(positive) or down(negative)
     for(int i=dhole; i>=0; i--){
       double & R = s[i].hole_R, dR=0; // s[i].hole_dR=0;
@@ -729,7 +727,7 @@ public:
 	      }
 	    }
 	    else if(R<R0){
-	      double P0=0;
+	      double P0=-s[i].hole_P;
 
 	      double Rn=RJ(j0, R, u, j0);
 	      double R1=RJ(j0+1, R0, u, j0);
@@ -814,20 +812,60 @@ public:
       // U(i, j) on vertical faces:   0 <= i < DSN,   0 <= j <= IRN  -> index = i*(IRN+1) + j
       // V(i, j) on horizontal faces: 0 <= i <= DSN,  0 <= j < IRN   -> index = offset_V + i*IRN + j
 
-      const int num_U=DSN*(IRN+1), num_V=(DSN+1)*IRN, N_DOF=num_U+num_V;
+      // 1. Identify connected trapped water pockets (i = 0 is open to surface, so top pocket is never trapped)
+      int cells[DSN], num_P=0; fill_n(cells, DSN, -1);
+      for(int i=1; i<=dhole; i++){
+	if(s[i].hole_R>Rz){
+	  if(s[i-1].hole_R<=Rz) num_P++; // Starts a new isolated pocket below an ice plug
+	  cells[i]=num_P-1;
+	}
+      }
+
+      const int num_U=DSN*(IRN+1), num_V=(DSN+1)*IRN, N_DOF=num_U+num_V+num_P;
       auto idxU = [&](int i, int j) { return i*(IRN+1)+j; };
       auto idxV = [&](int i, int j) { return num_U+i*IRN+j; };
+      auto idxP = [&](int i) { if(cells[i]<0){ cerr<<"no good: "<<i<<endl; exit(1); } return num_U+num_V+cells[i]; };
 
       bool fixt=false; // fixed v at top layer (true) or fixed r=-P_top (false)
-      bool fixb=true; // fixed u at last layer (no slip): bottom (true) or mid-layer (false) 
+      bool fixb=true;  // fixed u at last layer (no slip): bottom (true) or mid-layer (false) 
+
+      // Persistent solver & geometry cache across time steps
+      static Eigen::SimplicialLDLT<SparseMatrixType> solver;
+      static double rk_cached[DSN][IRN];
+      static int jr_cached[DSN];
+      static int cells_cached[DSN];
+      static uint steps_since_build = -1U;
+
+      bool reba = (steps_since_build >= 100);
+      if (!reba) {
+	for (int i = 0; i < DSN; i++) {
+	  int j1 = s[i].ice_jr;
+	  if (j1 != jr_cached[i] || cells[i] != cells_cached[i]) {
+	    reba = true;
+	    break;
+	  }
+	  double dr_local = rk[i][j1 + 1] - rk[i][j1];
+	  if (std::abs(rk[i][j1] - rk_cached[i][j1]) > 0.05 * dr_local) {
+	    reba = true;
+	    break;
+	  }
+	}
+      }
+      // reba=true;
 
       vector<TripletType> triplets;
-      triplets.reserve(N_DOF*12);
+      if (reba) triplets.reserve(N_DOF * 12);
       VectorType b = VectorType::Zero(N_DOF);
+
+      // Inside your cell and vertex loops, wrap ONLY triplets.push_back(...) in if (reba) { ... }
+      // Always populate b[...] on every step!
+
+      static DualCell dualcs[DSN][IRN];
 
       for(int i=0; i<DSN; i++){
 	for(int j=s[i].ice_jr; j<IRN; j++){
-	  DualCell c = compute_cell_geom(i, j, rk, zk);
+	  if(reba) dualcs[i][j] = compute_cell_geom(i, j, rk, zk);
+	  DualCell & c = dualcs[i][j];
 	  double invA = 1.0/c.area;
 
 	  // 8 local DOFs for cell (i,j):
@@ -857,7 +895,7 @@ public:
 	  // Stiffness K_loc = B^T * D * B * vol  (automatically symmetric!)
 	  for (int a = 0; a < 4; ++a) {
 	    double Ba[3] = { Br[a], Bh[a], Bz[a] };
-	    for (int b_idx = 0; b_idx < 4; ++b_idx) {
+	    if (reba) for (int b_idx = 0; b_idx < 4; ++b_idx) {
 	      double Bb[3] = { Br[b_idx], Bh[b_idx], Bz[b_idx] };
 	      double val = 0.0;
 	      for (int p = 0; p < 3; ++p) for (int q = 0; q < 3; ++q) val += Ba[p]*D[p][q]*Bb[q];
@@ -876,25 +914,64 @@ public:
 	  // Apply borehole/top water pressure -P directly on exposed faces of this cell!
 	  // Left face U(i,j) exposed to water hole:
 	  if (j == s[i].ice_jr && s[i].hole_R > Rz) {
-	    double P_wall = 0.0; // Total water pressure
+	    double P_wall = s[i].hole_P; // Total water pressure
 	    double area_face = 2.0*M_PI*c.r_f[0]*fabs(c.nz[0]);
 	    // Outward normal of ice points left (-r), so pressure pushes right (+r): +P_wall * area
 	    b[idxU(i, j)] += P_wall*area_face;
+	    if (reba) if(cells[i]>=0){
+	      int p_dof=idxP(i);
+	      triplets.push_back(TripletType(idxU(i, j), p_dof, -area_face));
+	      triplets.push_back(TripletType(p_dof, idxU(i, j), -area_face));
+	    }
 	  }
 	  // Top face V(i,j) exposed to surface or stepped water shelf:
 	  if ((i==0 && !fixt) || (i>0 && j<s[i-1].ice_jr)) {
-	    double P_top = 0.0;
+	    double P_top = i>0?s[i-1].hole_P:0.0;
 	    double area_face = 2.0*M_PI*c.r_f[2]*fabs(c.nr[2]);
 	    // If cell (i-1, j) just melted on this step, unload_z[i-1][j] releases its old vertical stress
 	    // Outward normal of ice points up (-z), so pressure pushes down (+z): +P_top * area
 	    b[idxV(i, j)] += P_top*area_face;
+	    if (reba) if(i>0 && cells[i-1]>=0){
+	      int p_dof=idxP(i-1);
+	      triplets.push_back(TripletType(idxV(i, j), p_dof, -area_face));
+	      triplets.push_back(TripletType(p_dof, idxV(i, j), -area_face));
+	    }
 	  }
 	  // Bottom overhang face V(i+1,j) exposed to water below:
 	  if (i+1 < DSN && j < s[i+1].ice_jr) {
-	    double P_bot = 0.0;
+	    double P_bot = s[i+1].hole_P;
 	    double area_face = 2.0*M_PI*c.r_f[3]*fabs(c.nr[3]);
 	    b[idxV(i+1, j)] -= P_bot*area_face;
+	    if (reba) if(cells[i+1]>=0){
+	      int p_dof=idxP(i+1);
+	      triplets.push_back(TripletType(idxV(i+1, j), p_dof, area_face));
+	      triplets.push_back(TripletType(p_dof, idxV(i+1, j), area_face));
+	    }
 	  }
+	}
+
+	if (cells[i] >= 0) {
+	  int p_dof = idxP(i);
+	  double R = s[i].hole_R;
+	  double dR = s[i].hole_dR;
+	  double R0 = R - dR;
+
+	  double delta=916.7/999.84; // at 0 C
+	  double eta=1/delta-1; // Volumetric expansion factor of freezing water (~9%)
+	  if (reba) {
+	    double Kw=1.96e9-7.15*min(0., s[i].hole_P); // Bulk modulus of liquid water, Pa (Tait's Equation)
+
+	    double A_water = ca(R) - (i <= drill ? ca(r_core) : 0.0); // ideally drill is withdrawn before any freezing
+	    double V_water = max(A_water * DSH, 1e-12);
+
+	    // Negative diagonal (-V_water / Kw) preserves exact saddle-point symmetry
+	    triplets.push_back(TripletType(p_dof, p_dof, -V_water / Kw));
+	  }
+
+	  // Freezing volume expansion source (dR < 0 during freezing -> positive overpressure dP > 0)
+	  // Multiplied by -1 to match the -V_water/Kw sign convention:
+	  double dV_freeze = -eta * 2.0 * M_PI * (R0 + 0.5 * dR) * dR * DSH;
+	  b[p_dof] -= dV_freeze;
 	}
 
 	{
@@ -904,13 +981,13 @@ public:
 	  double area_face = 2.0*M_PI*r_face*dz_face;
 
 	  // Outward normal is +r, so sigma_rr = -Yp * u_r / r adds positive diagonal stiffness
-	  triplets.push_back(TripletType(dof_out, dof_out, (Yp/r_face)*area_face));
+	  if (reba) triplets.push_back(TripletType(dof_out, dof_out, (Yp/r_face)*area_face));
 	  // Balance existing radial stress and existing radial displacement at the outer wall
 	  b[dof_out] -= Yp * (s[i].ice_u[IRN] / r_face) * area_face;
 	}
       }
 
-      if(fixb){
+      if (reba) if(fixb){
 	// Bottom bed radial no-slip traction at i = DSN (u_r = 0 at z_bed)
 	// Applies to interior vertical faces j1 < j < IRN (or j1 <= j <= IRN if hole is open at bed)
 	int j_start = (s[DSN-1].hole_R > Rz) ? s[DSN-1].ice_jr : s[DSN-1].ice_jr + 1;
@@ -1011,7 +1088,7 @@ public:
 	  // Assemble symmetric stiffness + creep/stress residual
 	  for (int a = 0; a < 4; ++a) {
 	    if (B_rz[a] == 0.0) continue;
-	    for (int b_idx = 0; b_idx < 4; ++b_idx) {
+	    if (reba) for (int b_idx = 0; b_idx < 4; ++b_idx) {
 	      if (B_rz[b_idx] == 0.0) continue;
 	      triplets.push_back(TripletType(sdof[a], sdof[b_idx], G * B_rz[a] * B_rz[b_idx] * vol_dual));
 	    }
@@ -1024,7 +1101,10 @@ public:
 	}
       }
 
-      vector<bool> fixed(N_DOF, false);
+      static vector<bool> fixed;
+      if (reba) {
+	// Filter fixed DOFs symmetrically, setFromTriplets, makeCompressed, and solver.compute(A)
+      fixed.assign(N_DOF, false);
 
       // 1. Mark all inactive DOFs inside the open water hole (j < s[i].ice_jr) as fixed = 0
       for (int i = 0; i < DSN; ++i) {
@@ -1068,11 +1148,24 @@ public:
       A.setFromTriplets(sym_triplets.begin(), sym_triplets.end());
       A.makeCompressed();
 
-      Eigen::SimplicialLDLT<SparseMatrixType> solver;
       solver.compute(A);
       if(solver.info() != Eigen::Success){
 	cerr << "Decomposition failed!" << endl;
 	exit(1);
+      }
+
+      for (int i = 0; i < DSN; i++) {
+	jr_cached[i] = s[i].ice_jr;
+	cells_cached[i] = cells[i];
+	rk_cached[i][s[i].ice_jr] = rk[i][s[i].ice_jr];
+      }
+      steps_since_build = 0;
+      } else {
+	// Zero out pinned DOFs in b directly when reusing A
+	for (int d = 0; d < N_DOF; ++d) {
+	  if (fixed[d]) b[d] = 0.0;
+	}
+	steps_since_build++;
       }
 
       VectorType disp = solver.solve(b);
@@ -1085,7 +1178,7 @@ public:
 	for(int j=s[i].ice_jr; j<IRN; j++) {
 	  du[i][j]=disp[idxU(i, j)], dv[i][j]=disp[idxV(i, j)];
 
-	  DualCell c = compute_cell_geom(i, j, rk, zk);
+	  DualCell & c = dualcs[i][j];
 	  double invA = 1.0/c.area;
 
 	  // 8 local DOFs for cell (i,j):
@@ -1119,6 +1212,7 @@ public:
 	  s[i].ice_z[j] += Yq*eps_zz+Ys*(eps_rr+eps_hh)-Yt*dT[i][j]-Yp*cz[i][j];
 	}
 	du[i][IRN]=disp[idxU(i, IRN)];
+	if(cells[i]>=0) s[i].hole_P+=disp[idxP(i)]; else s[i].hole_P=0;
       }
 
       for (int i = 1; i < DSN; ++i) {
@@ -1160,40 +1254,6 @@ public:
 	}
       }
 
-      /*
-      for(int i=dhole-1; i>0; i--){
-	double & R = s[i].hole_R, dR=s[i].hole_dR;
-	double * y = s[i].ice_y;
-	double R0=R-dR;
-
-	double * u = s[i].ice_u;
-	double * v = s[i].ice_v;
-	double * r = s[i].ice_r;
-	double * h = s[i].ice_h;
-	double * z = s[i].ice_z;
-	double * b = s[i].ice_b;
-	double * d = s[i].ice_d;
-
-	double T[IRN], To=0, ro=0;
-	double * t = s[i].ice_t;
-
-	int j0=s[i].ice_jr, j1=JR(R, u, j0); s[i].ice_jr=j1;
-
-	{
-	  double dP=0;
-
-	  if(R>Rz){
-	    double delta=916.7/999.84; // at 0 C
-	    double eta=1/delta-1; // Volumetric expansion factor of freezing water (~9%)
-	    double Kw=1.96e9-7.15*min(0., r[j1]); // Bulk modulus of liquid water, Pa (Tait's Equation)
-	    dP=-(eta*(R0+dR/2)*dR+R0*du[j1])/(1+Yp/(2*Kw));
-	  }
-
-	  res[i]=dP, tos[i]=R0;
-	}
-      }
-      */
-
       double dP=0, dR=0;
       for(int i=DSN-1, k=i; i>=0; i--){
 	double & R = s[i].hole_R;
@@ -1208,23 +1268,6 @@ public:
 	double * d = s[i].ice_d;
 
 	int j1=s[i].ice_jr;
-
-	/*
-	if(i<k) k=i;
-	if(i==k) dP=0, dR=0;
-	for(; k>=0 && s[k].hole_R>Rz; k--) dP+=res[k], dR+=sq(tos[k]);
-	if(k<0) dP=0, dR=0;
-
-	double pp=dR>0?sq(R)*dP/dR:0;
-
-	for(int j=j1; j<IRN; j++){
-	  double Rj=RJ(j, R, u, j1);
-	  double pu=pp/Rj, er=Yp*pu/Rj;
-	  du[j]+=pu;
-	  r[j]-=er;
-	  h[j]+=er;
-	}
-	*/
 
 	{
 	  double vr[IRN];
@@ -1385,7 +1428,7 @@ int main(int arg_c, char *arg_a[]){
 	for(int i=0; i<DSN; i++) if(a.take(i)) a.output(tl, i);
 	tl+=del;
       }
-      t+=dt;
+      t+=dt; // if(t>100000) exit(0);
     }
   }
 
